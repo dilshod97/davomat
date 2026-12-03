@@ -1,9 +1,11 @@
 """Mas'ul/super admin uchun alohida panel (session login/parol bilan)."""
 
 import json
+import logging
 from functools import wraps
 
 from django.contrib.auth import authenticate, login, logout
+from django.db import transaction
 from django.db.models import Avg, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -15,6 +17,10 @@ from account.models import Sector, User
 from .. import services
 from ..ai import AIError
 from ..models import AnswerOption, Assignment, Attempt, Document, Question
+
+logger = logging.getLogger(__name__)
+
+COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
 def panel_login_required(view):
@@ -92,8 +98,9 @@ def document_new(request):
         if request.FILES.get("source_file"):
             doc.source_file = request.FILES["source_file"]
             doc.source_type = "docx"
-        if request.FILES.get("cover_image"):
-            doc.cover_image = request.FILES["cover_image"]
+        cover = request.FILES.get("cover_image")
+        if cover and cover.name.lower().endswith(COVER_EXTS):
+            doc.cover_image = cover  # HEIC va boshqalar Telegram'da ishlamaydi
         doc.save()
         return redirect(f"/panel/documents/{doc.id}/")
     return render(request, "panel/document_form.html", {
@@ -131,8 +138,10 @@ def action_analyze(request, document_id):
         services.analyze_document(doc, n_questions=n)
         return JsonResponse({"ok": True})
     except AIError as exc:
-        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
+        logger.warning("AI analyze failed doc=%s: %s", doc.id, exc)
+        return JsonResponse({"ok": False, "error": f"AI жавоб бермади: {exc}"}, status=400)
     except Exception as exc:
+        logger.exception("AI analyze crashed doc=%s", doc.id)
         return JsonResponse({"ok": False, "error": f"Хатолик: {exc}"}, status=500)
 
 
@@ -141,58 +150,128 @@ def action_analyze(request, document_id):
 def save_document(request, document_id):
     """Summary, savollar, chegaraga va kimga yuborilishini saqlaydi (JSON)."""
     doc = get_object_or_404(Document, id=document_id)
-    data = json.loads(request.body or "{}")
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"ok": False, "error": "Нотўғри маълумот юборилди."}, status=400)
 
-    doc.title = (data.get("title") or doc.title).strip()
-    doc.summary = data.get("summary", doc.summary)
-    doc.pass_threshold = int(data.get("pass_threshold") or doc.pass_threshold)
-    doc.target_type = data.get("target_type", doc.target_type)
-    doc.save()
-
-    doc.target_sectors.set(data.get("sector_ids", []))
-    doc.target_users.set(data.get("user_ids", []))
-
-    # savollar
     questions = data.get("questions")
     if questions is not None:
-        doc.questions.all().delete()
-        for qi, q in enumerate(questions):
-            question = Question.objects.create(document=doc, text=q.get("text", "").strip(), order=qi)
-            for oi, opt in enumerate(q.get("options", [])):
-                AnswerOption.objects.create(
-                    question=question,
-                    text=(opt.get("text") or "").strip(),
-                    is_correct=bool(opt.get("is_correct")),
-                    order=oi,
-                )
-    if doc.status == "draft" and doc.questions.exists():
-        doc.status = "generated"
-        doc.save(update_fields=["status"])
+        error = _validate_questions(questions)
+        if error:
+            return JsonResponse({"ok": False, "error": error}, status=400)
 
-    return JsonResponse({"ok": True})
+    try:
+        threshold = int(data.get("pass_threshold") or doc.pass_threshold)
+    except (TypeError, ValueError):
+        threshold = -1
+    if not 0 <= threshold <= 100:
+        return JsonResponse({"ok": False, "error": "Ўтиш чегараси 0 дан 100 гача бўлиши керак."}, status=400)
+
+    target_type = data.get("target_type", doc.target_type)
+    sector_ids = data.get("sector_ids", [])
+    user_ids = data.get("user_ids", [])
+    if target_type == "sector" and not sector_ids:
+        return JsonResponse({"ok": False, "error": "Камида битта шўъбани танланг."}, status=400)
+    if target_type == "users" and not user_ids:
+        return JsonResponse({"ok": False, "error": "Камида битта ходимни танланг."}, status=400)
+
+    with transaction.atomic():
+        doc.title = (data.get("title") or doc.title).strip()
+        doc.summary = data.get("summary", doc.summary)
+        doc.pass_threshold = threshold
+        doc.target_type = target_type
+        doc.save()
+
+        doc.target_sectors.set(sector_ids)
+        doc.target_users.set(user_ids)
+
+        if questions is not None:
+            doc.questions.all().delete()
+            for qi, q in enumerate(questions):
+                question = Question.objects.create(document=doc, text=q.get("text", "").strip(), order=qi)
+                for oi, opt in enumerate(q.get("options", [])):
+                    AnswerOption.objects.create(
+                        question=question,
+                        text=(opt.get("text") or "").strip(),
+                        is_correct=bool(opt.get("is_correct")),
+                        order=oi,
+                    )
+        if doc.status == "draft" and doc.questions.exists():
+            doc.status = "generated"
+            doc.save(update_fields=["status"])
+
+    return JsonResponse({
+        "ok": True,
+        "recipients": doc.target_user_queryset().count(),
+    })
+
+
+def _validate_questions(questions):
+    """Saqlashdan oldin savollarni tekshiradi; xato bo'lsa matnini qaytaradi."""
+    for qi, q in enumerate(questions, start=1):
+        if not (q.get("text") or "").strip():
+            return f"{qi}-савол матни бўш."
+        opts = q.get("options") or []
+        filled = [o for o in opts if (o.get("text") or "").strip()]
+        if len(filled) != len(opts):
+            return f"{qi}-саволда бўш вариант бор — тўлдиринг ёки ўчиринг."
+        if len(opts) < 2:
+            return f"{qi}-саволда камида 2 та вариант бўлиши керак."
+        if sum(1 for o in opts if o.get("is_correct")) != 1:
+            return f"{qi}-саволда битта тўғри жавобни белгиланг."
+    return None
 
 
 @panel_login_required
 @require_POST
 def upload_cover(request, document_id):
     doc = get_object_or_404(Document, id=document_id)
-    if request.FILES.get("cover_image"):
-        doc.cover_image = request.FILES["cover_image"]
-        doc.save(update_fields=["cover_image"])
-    return redirect(f"/panel/documents/{doc.id}/")
+    f = request.FILES.get("cover_image")
+    if not f:
+        return JsonResponse({"ok": False, "error": "Расм танланмаган."}, status=400)
+    if not f.name.lower().endswith(COVER_EXTS):
+        return JsonResponse({
+            "ok": False,
+            "error": "Фақат JPG, PNG ёки WEBP расм. iPhone'даги HEIC расмни Telegram қабул қилмайди.",
+        }, status=400)
+    if f.size > 10 * 1024 * 1024:
+        return JsonResponse({"ok": False, "error": "Расм 10 МБ дан катта бўлмасин."}, status=400)
+    doc.cover_image = f
+    doc.save(update_fields=["cover_image"])
+    return JsonResponse({"ok": True, "url": doc.cover_image.url})
+
+
+@panel_login_required
+@require_POST
+def remove_cover(request, document_id):
+    doc = get_object_or_404(Document, id=document_id)
+    doc.cover_image = None
+    doc.save(update_fields=["cover_image"])
+    return JsonResponse({"ok": True})
 
 
 @panel_login_required
 @require_POST
 def action_publish(request, document_id):
     doc = get_object_or_404(Document, id=document_id)
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        data = {}
     if not doc.questions.exists():
         return JsonResponse({"ok": False, "error": "Аввал тест саволларини тайёрланг."}, status=400)
+    if not doc.target_user_queryset().exists():
+        return JsonResponse({
+            "ok": False,
+            "error": "Қабул қилувчи йўқ: танланган ходимларда Telegram (chat_id) уланмаган ёки ҳеч ким танланмаган.",
+        }, status=400)
     try:
-        stats = services.publish_document(doc)
-        return JsonResponse({"ok": True, **stats})
+        stats = services.publish_document(doc, resend=bool(data.get("resend")))
     except Exception as exc:
+        logger.exception("publish crashed doc=%s", doc.id)
         return JsonResponse({"ok": False, "error": f"Хатолик: {exc}"}, status=500)
+    return JsonResponse({"ok": True, **stats})
 
 
 # --------------------------------------------------------------------------- #

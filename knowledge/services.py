@@ -61,27 +61,42 @@ def assign_users(document: Document):
     return created
 
 
-def publish_document(document: Document):
-    """Xodimlarga tayinlab, bot orqali yuboradi."""
+def publish_document(document: Document, resend: bool = False):
+    """Xodimlarga tayinlab, bot orqali yuboradi.
+
+    resend=True bo'lsa avval yuborilganlarga ham qayta yuboradi (test uchun).
+    """
     from .broadcast import send_document_to_user
 
     assignments = assign_users(document)
 
-    sent, failed = 0, 0
+    sent, skipped, failures = 0, 0, []
     for assignment in assignments:
-        if assignment.notified:
+        if assignment.notified and not resend:
+            skipped += 1
             continue
-        ok = send_document_to_user(document, assignment.user)
+        ok, error = send_document_to_user(document, assignment.user)
         if ok:
             assignment.notified = True
             assignment.sent_at = timezone.now()
             assignment.save(update_fields=["notified", "sent_at"])
             sent += 1
         else:
-            failed += 1
+            u = assignment.user
+            failures.append({
+                "name": f"{u.last_name} {u.first_name}".strip(),
+                "error": error,
+            })
 
-    document.status = "published"
-    document.published_at = timezone.now()
-    document.save(update_fields=["status", "published_at", "updated_at"])
+    if sent:
+        document.status = "published"
+        document.published_at = timezone.now()
+        document.save(update_fields=["status", "published_at", "updated_at"])
 
-    return {"total": len(assignments), "sent": sent, "failed": failed}
+    return {
+        "total": len(assignments),
+        "sent": sent,
+        "skipped": skipped,
+        "failed": len(failures),
+        "failures": failures,
+    }

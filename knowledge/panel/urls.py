@@ -11,6 +11,7 @@ urlpatterns = [
     path("documents/<int:document_id>/analyze/", views.action_analyze, name="panel-analyze"),
     path("documents/<int:document_id>/save/", views.save_document, name="panel-save"),
     path("documents/<int:document_id>/cover/", views.upload_cover, name="panel-cover"),
+    path("documents/<int:document_id>/cover/remove/", views.remove_cover, name="panel-cover-remove"),
     path("documents/<int:document_id>/publish/", views.action_publish, name="panel-publish"),
     path("documents/<int:document_id>/stats/", views.document_stats, name="panel-stats"),
 ]

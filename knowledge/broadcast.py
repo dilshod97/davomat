@@ -5,11 +5,15 @@ orqali yuboriladi — bot process'iga bog'liq emas.
 """
 
 import html
+import json
+import logging
 import re
 
 import requests
 from django.conf import settings
 from rest_framework_simplejwt.tokens import AccessToken
+
+logger = logging.getLogger(__name__)
 
 TYPE_EMOJI = {
     "decree": "📜",
@@ -85,10 +89,37 @@ def _keyboard(read_url, quiz_url):
     }
 
 
-def send_document_to_user(document, user) -> bool:
-    """Bitta xodimga chiroyli xabar (rasm bo'lsa — rasm bilan) + knopkalar."""
+PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _tg_error(resp) -> str:
+    """Telegram javobidan tushunarli xato matni."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return f"HTTP {resp.status_code}"
+    if data.get("ok"):
+        return ""
+    desc = data.get("description") or f"HTTP {resp.status_code}"
+    hints = {
+        "bot was blocked by the user": "ходим ботни блоклаган",
+        "chat not found": "ходим ботга /start босмаган (chat топилмади)",
+        "user is deactivated": "Telegram аккаунти ўчирилган",
+        "IMAGE_PROCESS_FAILED": "расм форматини Telegram қабул қилмади",
+    }
+    for key, uz in hints.items():
+        if key.lower() in desc.lower():
+            return f"{uz} ({desc})"
+    return desc
+
+
+def send_document_to_user(document, user):
+    """Bitta xodimga chiroyli xabar (rasm bo'lsa — rasm bilan) + knopkalar.
+
+    Qaytaradi: (ok: bool, error: str). Muqova rasm o'tmasa matnli xabarga qaytadi.
+    """
     if not user.chat_id:
-        return False
+        return False, "ходимда chat_id йўқ (ботга уланмаган)"
 
     read_url, quiz_url = _webapp_urls(document, user)
     caption = build_caption(document)
@@ -96,11 +127,14 @@ def send_document_to_user(document, user) -> bool:
     api = f"https://api.telegram.org/bot{settings.BOT_TOKEN}"
 
     cover = getattr(document, "cover_image", None)
+    if cover and not cover.name.lower().endswith(PHOTO_EXTS):
+        cover = None  # HEIC va boshqalarni Telegram qabul qilmaydi
     default_cover = getattr(settings, "KNOWLEDGE_DEFAULT_COVER", "")
 
+    photo_error = ""
     try:
+        resp = None
         if cover:
-            # yuklangan muqova rasm — multipart bilan
             cover.open("rb")
             try:
                 resp = requests.post(
@@ -109,7 +143,7 @@ def send_document_to_user(document, user) -> bool:
                         "chat_id": user.chat_id,
                         "caption": caption[:1024],
                         "parse_mode": "HTML",
-                        "reply_markup": __import__("json").dumps(keyboard),
+                        "reply_markup": json.dumps(keyboard),
                     },
                     files={"photo": cover},
                     timeout=60,
@@ -128,18 +162,30 @@ def send_document_to_user(document, user) -> bool:
                 },
                 timeout=60,
             )
-        else:
-            resp = requests.post(
-                f"{api}/sendMessage",
-                json={
-                    "chat_id": user.chat_id,
-                    "text": caption,
-                    "parse_mode": "HTML",
-                    "reply_markup": keyboard,
-                    "disable_web_page_preview": True,
-                },
-                timeout=30,
-            )
-        return resp.status_code == 200 and resp.json().get("ok", False)
-    except requests.RequestException:
-        return False
+        if resp is not None:
+            if resp.status_code == 200 and resp.json().get("ok"):
+                return True, ""
+            photo_error = _tg_error(resp)
+            logger.warning("sendPhoto failed user=%s: %s", user.id, photo_error)
+
+        resp = requests.post(
+            f"{api}/sendMessage",
+            json={
+                "chat_id": user.chat_id,
+                "text": caption,
+                "parse_mode": "HTML",
+                "reply_markup": keyboard,
+                "disable_web_page_preview": True,
+            },
+            timeout=30,
+        )
+        if resp.status_code == 200 and resp.json().get("ok"):
+            return True, ""
+        error = _tg_error(resp)
+        if photo_error and photo_error != error:
+            error = f"{error}; расм: {photo_error}"
+        logger.warning("sendMessage failed user=%s: %s", user.id, error)
+        return False, error
+    except requests.RequestException as exc:
+        logger.warning("Telegram request failed user=%s: %s", user.id, exc)
+        return False, f"Telegram'га уланиб бўлмади: {exc}"
